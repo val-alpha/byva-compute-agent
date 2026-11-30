@@ -9,7 +9,7 @@ use byva_compute_agent::error::Result;
 use byva_compute_agent::identity::AgentId;
 use byva_compute_agent::messaging::MessageKind;
 use byva_compute_agent::shared_memory as memory;
-use byva_compute_agent::tasks::{TaskKind, TaskStatus};
+use byva_compute_agent::tasks::{FanoutTarget, TaskKind, TaskStatus};
 
 #[derive(Parser)]
 #[command(
@@ -57,6 +57,8 @@ enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// Daftar node komputasi yang terdaftar dan masih hidup
+    Nodes,
 }
 
 #[derive(Subcommand)]
@@ -82,6 +84,33 @@ enum TaskAction {
         #[arg(long)]
         b: Option<f64>,
     },
+    /// Bagi pekerjaan training menjadi beberapa shard untuk node lain
+    Fanout {
+        /// Jumlah shard yang dibuat
+        #[arg(long, short)]
+        shards: u32,
+        /// Jalur dataset relatif di node pelaksana
+        #[arg(long)]
+        dataset: Option<String>,
+        /// Agent pelaksana, atau "auto" untuk memilih node hidup beban terendah
+        #[arg(long, short, default_value = "auto")]
+        to: String,
+        /// Jumlah core per shard
+        #[arg(long)]
+        cores: Option<u32>,
+        /// Awalan jalur hasil di node pelaksana
+        #[arg(long)]
+        output_prefix: Option<String>,
+        /// Argumen tambahan untuk runner training (dapat diulang)
+        #[arg(long = "arg")]
+        args: Vec<String>,
+    },
+    /// Agregasi hasil seluruh shard dalam satu grup dan tulis laporan
+    Aggregate {
+        /// ID grup hasil task fanout
+        #[arg(long, short)]
+        group: String,
+    },
     /// Daftar tugas
     List {
         /// Saring menurut agent pelaksana
@@ -90,6 +119,9 @@ enum TaskAction {
         /// Saring menurut status
         #[arg(long, value_enum)]
         status: Option<TaskStatusArg>,
+        /// Saring menurut ID grup shard
+        #[arg(long)]
+        group: Option<String>,
     },
     /// Tampilkan satu tugas
     Status {
@@ -188,7 +220,8 @@ fn load_config() -> Result<Config> {
 async fn run() -> Result<i32> {
     let cli = Cli::parse();
     let config = load_config()?;
-    let ctx = Ctx::new(config);
+    let mut ctx = Ctx::new(config);
+    ctx.attach_runner()?;
 
     let result = match &cli.command {
         Command::Check => {
@@ -235,6 +268,7 @@ async fn run() -> Result<i32> {
         }
         Command::Task { action } => run_task(&ctx, action).await,
         Command::Memory { action } => run_memory(&ctx, action).await,
+        Command::Nodes => run_nodes(&ctx).await,
     };
 
     ctx.shutdown().await;
@@ -270,14 +304,71 @@ async fn run_task(ctx: &Ctx, action: &TaskAction) -> Result<i32> {
             println!("  jenis : {:?}", task.kind);
             Ok(0)
         }
-        TaskAction::List { to, status } => {
+        TaskAction::Fanout {
+            shards,
+            dataset,
+            to,
+            cores,
+            output_prefix,
+            args,
+        } => {
+            let target = if to.eq_ignore_ascii_case("auto") {
+                FanoutTarget::Auto
+            } else {
+                FanoutTarget::Agent(AgentId::new(to.clone())?)
+            };
+            let plan = byva_compute_agent::tasks::fanout_train_shards(
+                &ctx.client,
+                &ctx.config.agent_id,
+                *shards,
+                dataset.clone(),
+                &target,
+                *cores,
+                output_prefix.clone(),
+                args.clone(),
+                ctx.config.heartbeat_timeout,
+            )
+            .await?;
+            println!("Fanout {} shard selesai.", plan.task_ids.len());
+            println!("  group : {}", plan.group_id);
+            for (id, target) in plan.task_ids.iter().zip(&plan.targets) {
+                println!("  tugas : {} -> {target}", id);
+            }
+            println!(
+                "Agregasi hasil nanti: task aggregate --group {}",
+                plan.group_id
+            );
+            Ok(0)
+        }
+        TaskAction::Aggregate { group } => {
+            let report =
+                byva_compute_agent::tasks::aggregate_group(&ctx.client, group).await?;
+            println!("Grup {}: {} tugas", report.group_id, report.total);
+            println!("  selesai : {}", report.completed);
+            println!("  gagal   : {}", report.failed);
+            println!("  berjalan: {}", report.pending);
+            if report.all_done {
+                println!(
+                    "Laporan lengkap tersimpan di catatan '{}'.",
+                    byva_compute_agent::tasks::note_title_for_group(&report.group_id)
+                );
+                Ok(0)
+            } else {
+                println!("Belum semua shard selesai; laporan belum ditulis.");
+                Ok(0)
+            }
+        }
+        TaskAction::List { to, status, group } => {
             let target = match to {
                 Some(value) => Some(AgentId::new(value.clone())?),
                 None => None,
             };
             let filter = status.map(TaskStatus::from);
-            let tasks =
+            let mut tasks =
                 byva_compute_agent::tasks::fetch_tasks(&ctx.client, target.as_ref(), filter).await?;
+            if let Some(group) = group {
+                tasks.retain(|task| task.group_id.as_deref() == Some(group.as_str()));
+            }
             println!("{} tugas ditemukan.", tasks.len());
             for task in tasks {
                 println!(
@@ -289,6 +380,9 @@ async fn run_task(ctx: &Ctx, action: &TaskAction) -> Result<i32> {
                     task.assigned_to,
                     task.title
                 );
+                if let Some(group) = &task.group_id {
+                    println!("      grup : {group}");
+                }
                 if let Some(result) = &task.result {
                     println!("      hasil: {} ({})", result.message, if result.ok { "ok" } else { "gagal" });
                 }
@@ -330,6 +424,23 @@ async fn run_task(ctx: &Ctx, action: &TaskAction) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+async fn run_nodes(ctx: &Ctx) -> Result<i32> {
+    let nodes = byva_compute_agent::capacity::live_nodes(&ctx.client, ctx.config.heartbeat_timeout).await?;
+    println!("{} node komputasi hidup (heartbeat < {:?}).", nodes.len(), ctx.config.heartbeat_timeout);
+    for node in nodes {
+        println!(
+            "  {:<16} | {} core | {} MB | {}/{} job | terakhir {}",
+            node.agent,
+            node.cores.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+            node.mem_mb.map(|m| m.to_string()).unwrap_or_else(|| "?".into()),
+            node.jobs_running.map(|j| j.to_string()).unwrap_or_else(|| "?".into()),
+            node.max_jobs.map(|j| j.to_string()).unwrap_or_else(|| "?".into()),
+            node.last_seen.to_rfc3339()
+        );
+    }
+    Ok(0)
 }
 
 async fn run_memory(ctx: &Ctx, action: &MemoryAction) -> Result<i32> {

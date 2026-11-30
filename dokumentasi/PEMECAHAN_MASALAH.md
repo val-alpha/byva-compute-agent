@@ -33,6 +33,23 @@ Endpoint `BYVA_MCP_URL` tidak menunjuk ke path `/mcp`. Pastikan nilainya berakhi
 - Daemon Agent 2 harus berjalan (`systemctl status byva-compute-agent`) atau jalankan `AGENT_ID=agent-2 byva-compute-agent receive` manual.
 - Jenis tugas yang tidak dikenal akan dilaporkan `failed` dengan alasan pada catatan tugas.
 
+## Tugas train-shard ditandai gagal: "node ini tidak mengonfigurasi TRAIN_RUNNER_CMD"
+
+- Node pelaksana belum mengatur `TRAIN_RUNNER_CMD` di `.env`/`/etc/byva/byva.env`. Tipe `train-shard` hanya jalan di node yang mengaktifkannya.
+- Setelah mengisi variabel, `sudo systemctl restart byva-compute-agent`.
+- Gunakan `task fanout --to <agent>` eksplisit agar shard hanya ke node yang punya runner.
+
+## Tidak ada node saat `task fanout --to auto` atau `nodes` kosong
+
+- Belum ada node lain yang menjalankan `serve` (heartbeat tidak ada atau sudah kedaluwarsa > `HEARTBEAT_TIMEOUT_SECS`).
+- Pastikan daemon pelaksana hidup: `systemctl status byva-compute-agent`, lalu tunggu satu siklus polling.
+
+## Job training berjalan tapi tugas tidak kunjung selesai
+
+- Hasil job dilaporkan pada siklus `serve` berikutnya; pastikan daemon tetap berjalan.
+- Cek progres berkala di catatan `Log/<task-id>` di Byva-Brain.
+- Jika proses agent mati saat job berjalan, saat hidup kembali tugas akan direset ke `assigned` (reclaim) dan dieksekusi ulang.
+
 ## Endpoint `/health` tidak merespons
 
 - `/health` hanya dibuka pada mode `serve`, bukan oleh perintah `check`/`send`/`receive`.

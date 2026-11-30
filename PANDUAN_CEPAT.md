@@ -78,7 +78,9 @@ Laporan status tugas dapat dilihat siapa pun:
 ./target/release/byva-compute-agent task status --id <uuid-tugas>
 ```
 
-Jenis tugas bawaan: `echo` (kembalikan teks), `ping` (cek kehadiran agent), `sum` (penjumlahan dua angka).
+Jenis tugas bawaan: `echo` (kembalikan teks), `ping` (cek kehadiran agent), `sum` (penjumlahan dua angka), dan `train-shard` (job training nyata, Fase 1–4).
+
+Untuk pembagian kerja training byva-v1 (fanout shard, node, laporan grup), lihat [dokumentasi/TRAINING_BYVA_V1.md](dokumentasi/TRAINING_BYVA_V1.md).
 
 ## 7. Uji memori bersama
 

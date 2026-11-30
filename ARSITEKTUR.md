@@ -42,7 +42,9 @@ byva-compute-agent/
 │   ├── client.rs           # adapter MCP: koneksi, retry/reconnect, pembungkus 8 tool notes
 │   ├── identity.rs         # tipe AgentId dengan validasi
 │   ├── messaging.rs        # envelope pesan, kotak masuk, acknowledgment
-│   ├── tasks.rs            # tipe tugas, delegasi, eksekusi bawaan, pelaporan status
+│   ├── tasks.rs            # tipe tugas, delegasi, eksekusi bawaan, fanout, laporan grup, reclaim
+│   ├── runner.rs           # runner proses training train-shard (Fase 1)
+│   ├── capacity.rs        # deteksi kapasitas, heartbeat, node hidup (Fase 2)
 │   ├── shared_memory.rs    # memori bersama key-value di atas catatan
 │   ├── health.rs           # state kesehatan + endpoint HTTP /health (axum)
 │   ├── error.rs            # tipe error terpusat (thiserror) + klasifikasi retryable
@@ -107,7 +109,40 @@ Semua objek domain disimpan sebagai catatan Byva-Brain dengan tag yang bermakna:
 }
 ```
 
-Siklus status: `assigned → in_progress → completed | failed`. Eksekusi tugas saat ini terbatas pada tiga jenis bawaan yang aman (`echo`, `ping`, `sum`) sehingga tidak ada risiko eksekusi perintah arbitrer; perluasan jenis tugas cukup menambah varian di `tasks.rs`.
+Siklus status: `assigned → in_progress → completed | failed`. Tiga jenis bawaan aman (`echo`, `ping`, `sum`) dieksekusi langsung di dalam proses agent. Jenis keempat, `train-shard`, dijelaskan di bagian [Fase 1–4](#fase-1-4-pembagian-kerja-training-byva-v1).
+
+## Fase 1–4: pembagian kerja training byva-v1
+
+Empat fase ini mengubah agent dari sekadar jembatan pesan menjadi **datacenter kecil untuk pembagian tugas CPU training byva-v1**.
+
+### Fase 1 — eksekusi nyata `train-shard`
+
+- Brain **tidak pernah** mengirim perintah; ia hanya mengirim payload parameter terkontrol: `shard_id`, `shards_total`, `dataset`, `output`, `cores`, `args`, `group_id`.
+- Perintah eksekusi ditentukan **lokal** di setiap node lewat `TRAIN_RUNNER_CMD`, misal:
+  `TRAIN_RUNNER_CMD=/opt/byva/train-worker --shard {shard_id} --total {shards_total} --data={dataset} --out={output} --cores={cores} {args}`
+- Placeholder opsional yang tidak dikirim membuat token template tersebut dilewati; `{args}` mengembang menjadi banyak argumen.
+- Eksekusi memakai `tokio::process::Command` **tanpa shell**; stdout/stderr dialirkan per baris ke ring buffer (100 baris terakhir); jalur relatif divalidasi (tanpa `..`, tanpa absolut) dan job berjalan di `TRAIN_WORKDIR`.
+- Konkurensi dibatasi `Semaphore(MAX_JOBS)`; setiap job punya `CancellationToken` untuk penghentian rapi saat shutdown (`SIGTERM`).
+- Progres ditulis berkala ke catatan `Log/<task-id>` (dihapus saat job selesai); hasil akhir (exit code, durasi, log tail, jalur output) ditulis ke field `result` tugas.
+
+### Fase 2 — kapasitas & antrian
+
+- Tiap siklus `serve`, node mendeteksi kapasitas (`available_parallelism` + `/proc/meminfo` best-effort), mendaftarkannya ke memori bersama (`node.<agent>.cores`, `.mem_mb`, `.jobs`) dan mengirim heartbeat `node.<agent>.heartbeat` = `<RFC3339>|<job berjalan>`.
+- `task fanout --shards N --dataset P --to auto` membuat satu `group_id`, memecah kerja menjadi N tugas `train-shard`, dan membagikannya round-robin ke node hidup (least-loaded menurut job/core). Target eksplisit `--to <agent>` juga didukung.
+- `nodes` menampilkan daftar node yang heartbeat-nya masih segar (< `HEARTBEAT_TIMEOUT_SECS`).
+
+### Fase 3 — artefak & laporan grup
+
+- Jalur output per shard dilaporkan di `result.data.output_path` tugas, bersama exit code dan log tail.
+- `task aggregate --group <id>` mengambil seluruh tugas dengan `group_id` sama; bila semua sudah `completed/failed`, laporan markdown ditulis ke catatan `Laporan/<grup>` (tabel shard → status → hasil) dengan tag `laporan`.
+- `task list --group <id>` menyaring tugas satu grup.
+
+### Fase 4 — pemulihan tugas (reclaim)
+
+- Tiap siklus `serve` (dan saat startup), tugas `in_progress` diperiksa:
+  - milik node lain yang heartbeat-nya kedaluwarsa → direset ke `assigned`;
+  - milik sendiri tetapi pekerjaannya tidak ada di registry runner dan `updated_at` sudah tua → direset ke `assigned` (proses sempat mati sebelum menyelesaikan job).
+- Node yang sedang menjalankan job tidak pernah di-reclaim (job terdaftar di registry runner). Dengan begini shard tidak menggantung selamanya bila satu cloud server mati.
 
 ### Memori bersama
 
@@ -127,6 +162,7 @@ Key-value sederhana: `memory set/get/delete/list`. Setiap entri menyimpan siapa 
 - Token hanya lewat variabel lingkungan (`BYVA_TOKEN`) atau `EnvironmentFile` systemd; tidak pernah ada di source code, log, atau dokumentasi.
 - Validasi ketat `AgentId` dan kunci memori mencegah injeksi judul catatan.
 - Timeout di dua lapis: HTTP client reqwest dan panggilan tool (transport rmcp).
+- Runner training (Fase 1): brain tidak bisa menjalankan perintah arbitrer — hanya parameter; eksekusi tanpa shell; jalur tervalidasi; detail lebih lanjut di [dokumentasi/KEAMANAN.md](dokumentasi/KEAMANAN.md).
 
 ## Kompromi desain yang disengaja
 

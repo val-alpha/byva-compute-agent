@@ -11,7 +11,14 @@ Ditulis penuh dalam **Rust** (edition 2024, runtime async Tokio) sehingga ringan
 - Delegasi tugas, eksekusi tugas bawaan (`echo`, `ping`, `sum`), dan pelaporan status (`assigned → in_progress → completed/failed`).
 - Memori bersama antar agent (key-value berbasis catatan `Memori/<kunci>`).
 - Retry dengan exponential backoff dan pemulihan sesi otomatis saat koneksi terputus.
-- 40 test (`cargo test`): unit + integrasi terhadap mock MCP server.
+- 61 test (`cargo test`): unit + integrasi terhadap mock MCP server.
+
+## Fase 1–4: fondasi datacenter training byva-v1
+
+- **Fase 1 — eksekusi nyata**: tipe tugas `train-shard` menjalankan job proses asinkron (Tokio) di node pelaksana. Perintah runner dikonfigurasi **lokal** di node (`TRAIN_RUNNER_CMD`), brain hanya mengirim parameter shard — tidak ada shell, tidak ada command arbitrer. Output job (exit code, durasi, log tail) dilaporkan kembali ke tugas.
+- **Fase 2 — kapasitas & antrian**: setiap node mendeteksi core/memori, mendaftar ke memori bersama (`node.<agent>.*`), dan mengirim heartbeat tiap siklus `serve`. `task fanout` membagi pekerjaan menjadi N shard dan membagikannya ke node hidup dengan beban terendah.
+- **Fase 3 — artefak & laporan**: jalur hasil per shard dilaporkan di data tugas; `task aggregate --group <id>` menulis laporan markdown `Laporan/<grup>` setelah semua shard selesai.
+- **Fase 4 — pemulihan job**: tugas `in_progress` milik node yang heartbeat-nya kedaluwarsa (atau milik sendiri tapi pekerjaannya hilang) direset otomatis ke `assigned` sehingga shard tidak menggantung selamanya.
 
 ## Mulai cepat
 
@@ -35,7 +42,10 @@ Baca [PANDUAN_CEPAT.md](PANDUAN_CEPAT.md) untuk langkah lengkap dan [ARSITEKTUR.
 | `receive` | Baca dan proses kotak masuk satu kali |
 | `serve` | Daemon: polling kotak masuk + endpoint kesehatan `/health` |
 | `task assign/list/status/update` | Delegasi dan pelaporan tugas |
+| `task fanout --shards N ...` | Bagi pekerjaan training menjadi N shard ke node hidup |
+| `task aggregate --group <id>` | Agregasi hasil shard + tulis laporan grup |
 | `memory set/get/list/delete` | Memori bersama antar agent |
+| `nodes` | Daftar node komputasi hidup (cores/mem/jobs/heartbeat) |
 
 ## Konfigurasi
 
@@ -54,6 +64,11 @@ Semua konfigurasi dibaca dari variabel lingkungan atau file `.env` (tidak ada cr
 | `RETRY_MAX_DELAY_MS` | tidak | `30000` | Delay backoff maksimal |
 | `HEALTH_BIND_ADDR` | tidak | `127.0.0.1:8080` | Alamat endpoint `/health` (mode `serve`) |
 | `RUST_LOG` | tidak | `info` | Level log terstruktur |
+| `TRAIN_RUNNER_CMD` | tidak | — | Template perintah runner training lokal (aktivasi tipe `train-shard`) |
+| `TRAIN_WORKDIR` | tidak | `byva-jobs` | Direktori kerja job training |
+| `MAX_JOBS` | tidak | `1` | Job training paralel maksimal per node |
+| `HEARTBEAT_TIMEOUT_SECS` | tidak | `120` | Umur heartbeat sebelum node dianggap mati |
+| `PROGRESS_INTERVAL_SECS` | tidak | `30` | Interval catatan progres job ke Byva-Brain |
 
 ## Deployment
 
@@ -76,4 +91,5 @@ Panduan lengkap ada di [dokumentasi/INSTALASI.md](dokumentasi/INSTALASI.md).
 - [agents/agent1/PANDUAN.md](agents/agent1/PANDUAN.md) — panduan khusus Agent 1
 - [agents/agent2/PANDUAN.md](agents/agent2/PANDUAN.md) — panduan khusus Agent 2
 - [dokumentasi/](dokumentasi/) — instalasi, pengaturan Byva-Brain, pemecahan masalah, keamanan
+- [dokumentasi/TRAINING_BYVA_V1.md](dokumentasi/TRAINING_BYVA_V1.md) — pembagian tugas CPU untuk training byva-v1 (Fase 1–4)
 - [contoh/](contoh/) — contoh pemakaian perintah

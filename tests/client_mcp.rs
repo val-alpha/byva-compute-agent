@@ -169,7 +169,7 @@ async fn siklus_delegasi_tugas_end_to_end() {
     .unwrap();
     assert_eq!(tasks.len(), 1);
 
-    let summary = byva_compute_agent::tasks::process_assigned_tasks(&client, &agent2)
+    let summary = byva_compute_agent::tasks::process_assigned_tasks(&client, &agent2, None)
         .await
         .unwrap();
     assert_eq!(summary.processed, 1);

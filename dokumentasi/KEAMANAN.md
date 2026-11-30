@@ -4,9 +4,21 @@
 
 1. **Tidak ada credential di source code.** `BYVA_TOKEN` hanya ada di variabel lingkungan atau `EnvironmentFile` systemd (`/etc/byva/byva.env`, permission `600`). File `.env` masuk `.gitignore`.
 2. **Fail-closed di server.** Byva-Brain menolak semua permintaan `/mcp` tanpa `Authorization: Bearer <token>`. Agent mengirim token pada setiap permintaan (termasuk handshake `initialize`).
-3. **Tidak ada eksekusi perintah arbitrer.** Tugas yang bisa dieksekusi otomatis hanya tiga jenis bawaan yang aman (`echo`, `ping`, `sum`). Agent tidak pernah menjalankan perintah shell dari isi pesan.
+3. **Tidak ada eksekusi perintah arbitrer.** Tugas bawaan (`echo`, `ping`, `sum`) aman sepenuhnya. Untuk tipe `train-shard` (Fase 1–4) berlaku model keamanan khusus, lihat bagian di bawah.
 4. **Endpoint kesehatan lokal.** `/health` default mendengarkan `127.0.0.1` saja. Bila ingin diakses monitoring, pindahkan ke antarmuka internal dan tetap batasi jaringan.
 5. **Input divalidasi.** `AgentId` dan kunci memori dibatasi karakternya sehingga tidak bisa disisipkan sebagai injeksi judul catatan.
+
+## Model keamanan runner training (train-shard)
+
+Tipe tugas `train-shard` mengeksekusi proses nyata, sehingga dirancang dengan batasan berikut:
+
+- **Brain hanya mengirim parameter, bukan perintah.** Payload terbatas pada field tervalidasi: `shard_id`, `shards_total`, `dataset`, `output`, `cores`, `args`, `group_id`.
+- **Perintah ditentukan lokal di node** melalui `TRAIN_RUNNER_CMD`. Node tanpa variabel ini menolak tipe `train-shard` (tugas ditandai gagal dengan alasan jelas).
+- **Tanpa shell.** Eksekusi memakai `tokio::process::Command` langsung (argv), sehingga tidak ada interpolasi shell, pipe, atau `; rm -rf` yang bisa dieksekusi.
+- **Jalur divalidasi.** `dataset` dan `output` wajib relatif: tanpa `/absolut`, tanpa komponen `..`, tidak boleh kosong; job berjalan di `TRAIN_WORKDIR`.
+- **`{args}` dibatasi argv.** Argumen tambahan dipisah menjadi argv (dipisah spasi saat fanout mengirimnya), tidak pernah digabung menjadi satu string shell.
+- **Kuota sumber daya.** `MAX_JOBS` membatasi jumlah job paralel per node (Semaphore Tokio); job dijalankan sebagai proses biasa di user systemd non-privileged (lihat unit `deploy/byva-compute-agent.service`).
+- **Pembatasan lebih lanjut disarankan** di sisi sistem: jalankan runner sebagai user khusus, batasi jaringan keluar job (mis. `systemd-nspawn`/firewall per-user), dan pasang kuota disk untuk `TRAIN_WORKDIR`.
 
 ## Rotasi token BYVA
 

@@ -63,3 +63,31 @@ sudo systemctl enable --now byva-compute-agent
 journalctl -u byva-compute-agent -f
 curl -s http://127.0.0.1:8080/health
 ```
+
+## Training byva-v1: fanout shard (Fase 1–4)
+
+```bash
+# di node pelaksana (agent-2): aktifkan runner training dulu di .env
+#   TRAIN_RUNNER_CMD=/opt/byva/train-worker --shard {shard_id} --total {shards_total} --data={dataset} --out={output} --cores={cores} {args}
+#   MAX_JOBS=1
+# lalu jalankan daemon agar node terdaftar + heartbeat:
+AGENT_ID=agent-2 byva-compute-agent serve
+
+# dari pengirim (agent-1): lihat node yang hidup
+AGENT_ID=agent-1 byva-compute-agent nodes
+
+# bagi pekerjaan training menjadi 4 shard ke node hidup beban terendah
+AGENT_ID=agent-1 byva-compute-agent task fanout \
+  --shards 4 \
+  --dataset data/byva-v1-2026.jsonl \
+  --cores 2 \
+  --output-prefix hasil/byva-v1 \
+  --arg --epochs=3
+# catat group yang dicetak, lalu pantau:
+AGENT_ID=agent-1 byva-compute-agent task list --group <group-id>
+
+# setelah semua shard selesai, tulis laporan markdown ke Byva-Brain
+AGENT_ID=agent-1 byva-compute-agent task aggregate --group <group-id>
+```
+
+Panduan lengkap training: [dokumentasi/TRAINING_BYVA_V1.md](../dokumentasi/TRAINING_BYVA_V1.md).

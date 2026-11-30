@@ -1,3 +1,4 @@
+use crate::capacity;
 use crate::error::Result;
 use crate::messaging::{InboxItem, Message, MessageKind, acknowledge, fetch_inbox};
 use crate::tasks;
@@ -11,6 +12,8 @@ pub struct PollSummary {
     pub tasks_processed: u32,
     pub tasks_completed: u32,
     pub tasks_failed: u32,
+    pub jobs_reported: u32,
+    pub tasks_reclaimed: u32,
 }
 
 pub async fn poll_once(ctx: &Ctx, limit: Option<usize>) -> Result<PollSummary> {
@@ -29,20 +32,49 @@ pub async fn poll_once(ctx: &Ctx, limit: Option<usize>) -> Result<PollSummary> {
         }
     }
 
-    let run = tasks::process_assigned_tasks(&ctx.client, &ctx.config.agent_id).await?;
+    let run = tasks::process_assigned_tasks(
+        &ctx.client,
+        &ctx.config.agent_id,
+        ctx.runner.as_deref(),
+    )
+    .await?;
     summary.tasks_processed = run.processed;
     summary.tasks_completed = run.completed;
     summary.tasks_failed = run.failed;
 
-    if summary.messages > 0 || summary.tasks_processed > 0 {
+    summary.jobs_reported = report_finished_jobs(ctx).await;
+
+    if summary.messages > 0 || summary.tasks_processed > 0 || summary.jobs_reported > 0 {
         tracing::info!(
-            "siklus pemrosesan: {} pesan, {} tugas selesai, {} tugas gagal",
+            "siklus pemrosesan: {} pesan, {} tugas diproses ({} selesai, {} gagal), {} hasil job dilaporkan",
             summary.messages,
+            summary.tasks_processed,
             summary.tasks_completed,
-            summary.tasks_failed
+            summary.tasks_failed,
+            summary.jobs_reported
         );
     }
     Ok(summary)
+}
+
+async fn report_finished_jobs(ctx: &Ctx) -> u32 {
+    let Some(runner) = &ctx.runner else {
+        return 0;
+    };
+    let results = runner.take_finished().await;
+    let mut reported = 0u32;
+    for job in &results {
+        match tasks::report_job_result(&ctx.client, job).await {
+            Ok(()) => reported += 1,
+            Err(e) => {
+                tracing::error!(
+                    "gagal melaporkan hasil job tugas {} ke brain: {e}",
+                    job.task_id
+                );
+            }
+        }
+    }
+    reported
 }
 
 async fn process_item(ctx: &Ctx, item: &InboxItem, summary: &mut PollSummary) -> Result<bool> {
@@ -76,15 +108,75 @@ fn print_chat(message: &Message) {
 
 pub async fn run_receive(ctx: &Ctx, limit: Option<usize>) -> Result<()> {
     let summary = poll_once(ctx, limit).await?;
-    println!(
-        "Kotak masuk {}: {} pesan dibaca, {} tugas diproses ({} selesai, {} gagal).",
-        ctx.config.agent_id,
-        summary.messages,
-        summary.tasks_processed,
-        summary.tasks_completed,
-        summary.tasks_failed
-    );
+    if let Some(runner) = &ctx.runner {
+        let results = runner.wait_all().await;
+        for job in &results {
+            match tasks::report_job_result(&ctx.client, job).await {
+                Ok(()) => tracing::info!("hasil job tugas {} dilaporkan", job.task_id),
+                Err(e) => tracing::error!("gagal melaporkan hasil job {}: {e}", job.task_id),
+            }
+        }
+        println!(
+            "Kotak masuk {}: {} pesan dibaca, {} tugas diproses ({} selesai, {} gagal), {} job training dilaporkan.",
+            ctx.config.agent_id,
+            summary.messages,
+            summary.tasks_processed,
+            summary.tasks_completed,
+            summary.tasks_failed,
+            results.len()
+        );
+    } else {
+        println!(
+            "Kotak masuk {}: {} pesan dibaca, {} tugas diproses ({} selesai, {} gagal).",
+            ctx.config.agent_id,
+            summary.messages,
+            summary.tasks_processed,
+            summary.tasks_completed,
+            summary.tasks_failed
+        );
+    }
     Ok(())
+}
+
+async fn capacity_cycle(ctx: &Ctx) {
+    let capacity = capacity::detect();
+    if let Err(e) = capacity::register_capacity(
+        &ctx.client,
+        &ctx.config.agent_id,
+        &capacity,
+        ctx.config.max_jobs,
+    )
+    .await
+    {
+        tracing::warn!("gagal mendaftarkan kapasitas node: {e}");
+    }
+    let running = match &ctx.runner {
+        Some(runner) => runner.active_count().await,
+        None => 0,
+    };
+    if let Err(e) = capacity::send_heartbeat(&ctx.client, &ctx.config.agent_id, running).await {
+        tracing::warn!("gagal mengirim heartbeat: {e}");
+    }
+}
+
+async fn reclaim_cycle(ctx: &Ctx) {
+    let Some(runner) = &ctx.runner else {
+        return;
+    };
+    match tasks::reclaim_stale_tasks(
+        &ctx.client,
+        &ctx.config.agent_id,
+        runner,
+        ctx.config.heartbeat_timeout,
+    )
+    .await
+    {
+        Ok(count) if count > 0 => {
+            tracing::info!("{} tugas kedaluwarsa direset ke assigned", count);
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("gagal reclaim tugas kedaluwarsa: {e}"),
+    }
 }
 
 pub async fn run_serve(ctx: &Ctx) -> Result<()> {
@@ -107,10 +199,14 @@ pub async fn run_serve(ctx: &Ctx) -> Result<()> {
     let interval = ctx.config.poll_interval;
 
     tracing::info!(
-        "mode serve dimulai: agent {} polling setiap {:?}",
+        "mode serve dimulai: agent {} polling setiap {:?}, max {} job paralel",
         agent,
-        interval
+        interval,
+        ctx.config.max_jobs
     );
+
+    capacity_cycle(ctx).await;
+    reclaim_cycle(ctx).await;
 
     loop {
         match poll_once(ctx, None).await {
@@ -122,6 +218,8 @@ pub async fn run_serve(ctx: &Ctx) -> Result<()> {
                 tracing::error!("siklus pemrosesan gagal (akan dicoba lagi): {e}");
             }
         }
+        capacity_cycle(ctx).await;
+        reclaim_cycle(ctx).await;
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
             _ = tokio::signal::ctrl_c() => {

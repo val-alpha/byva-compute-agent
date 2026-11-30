@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -20,6 +20,11 @@ pub struct Config {
     pub retry_base_delay: Duration,
     pub retry_max_delay: Duration,
     pub health_bind_addr: SocketAddr,
+    pub train_runner_cmd: Option<String>,
+    pub train_workdir: PathBuf,
+    pub max_jobs: usize,
+    pub heartbeat_timeout: Duration,
+    pub progress_interval: Duration,
 }
 
 impl Config {
@@ -70,6 +75,18 @@ impl Config {
             .parse()
             .map_err(|e| Error::Config(format!("HEALTH_BIND_ADDR tidak valid: {e}")))?;
 
+        let train_runner_cmd = env.get_opt("TRAIN_RUNNER_CMD");
+        let train_workdir =
+            PathBuf::from(env.get_opt("TRAIN_WORKDIR").unwrap_or_else(|| "byva-jobs".into()));
+        let max_jobs = read_u64(&env, "MAX_JOBS", 1)? as usize;
+        if max_jobs == 0 {
+            return Err(Error::Config("MAX_JOBS harus minimal 1".into()));
+        }
+        let heartbeat_timeout =
+            read_duration(&env, "HEARTBEAT_TIMEOUT_SECS", 120, Duration::from_secs)?;
+        let progress_interval =
+            read_duration(&env, "PROGRESS_INTERVAL_SECS", 30, Duration::from_secs)?;
+
         Ok(Self {
             byva_mcp_url,
             byva_token,
@@ -81,6 +98,11 @@ impl Config {
             retry_base_delay,
             retry_max_delay,
             health_bind_addr,
+            train_runner_cmd,
+            train_workdir,
+            max_jobs,
+            heartbeat_timeout,
+            progress_interval,
         })
     }
 

@@ -456,6 +456,11 @@ mod tests {
             retry_base_delay: Duration::from_millis(1),
             retry_max_delay: Duration::from_millis(5),
             health_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            train_runner_cmd: None,
+            train_workdir: "/tmp/byva-uji-jobs".into(),
+            max_jobs: 1,
+            heartbeat_timeout: Duration::from_secs(120),
+            progress_interval: Duration::from_millis(50),
         }
     }
 
