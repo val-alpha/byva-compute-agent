@@ -1,0 +1,26 @@
+[Unit]
+Description=Byva Compute Agent (jembatan MCP Byva-Brain)
+Documentation=https://github.com/val-alpha/byva-compute-agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=byva
+Group=byva
+EnvironmentFile=/etc/byva/byva.env
+ExecStart=/usr/local/bin/byva-compute-agent serve
+Restart=always
+RestartSec=5
+
+# Penguatan proses
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
